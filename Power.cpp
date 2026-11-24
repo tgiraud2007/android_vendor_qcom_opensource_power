@@ -69,6 +69,9 @@ using ::aidl::android::hardware::power::CompositionData;
 using ::aidl::android::hardware::power::CompositionUpdate;
 using ::aidl::android::hardware::power::IPower;
 using ::aidl::android::hardware::power::Mode;
+using ::aidl::android::hardware::power::SessionHint;
+using ::aidl::android::hardware::power::SessionMode;
+using ::aidl::android::hardware::power::SessionTag;
 using ::android::AidlMessageQueue;
 
 using ::ndk::ScopedAStatus;
@@ -271,23 +274,24 @@ ndk::ScopedAStatus Power::createHintSessionWithConfig(
         int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
         SessionTag tag, SessionConfig* config, std::shared_ptr<IPowerHintSession>* _aidl_return) {
     if (tag != SessionTag::OTHER && tag != SessionTag::SURFACEFLINGER && tag != SessionTag::HWUI &&
-        tag != SessionTag::GAME) {
+        tag != SessionTag::GAME && tag != SessionTag::APP && tag != SessionTag::SYSUI) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
-    auto out = createHintSession(tgid, uid, threadIds, durationNanos, _aidl_return);
+    if (threadIds.empty()) {
+        LOG(ERROR) << "Error: threadIds.size() shouldn't be 0";
+        *_aidl_return = nullptr;
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    *_aidl_return = setPowerHintSession(tgid, uid, threadIds, durationNanos, tag);
+    if (*_aidl_return == nullptr) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    }
     static_cast<PowerHintSessionImpl*>(_aidl_return->get())->getSessionConfig(config);
-    return out;
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig* _aidl_return) {
     static AidlMessageQueue<ChannelMessage, SynchronizedReadWrite> stubQueue{20, true};
-    static std::thread stubThread([&] {
-        ChannelMessage data;
-        // This loop will only run while there is data waiting
-        // to be processed, and blocks on a futex all other times
-        while (stubQueue.readBlocking(&data, 1, 0)) {
-        }
-    });
     _aidl_return->channelDescriptor = stubQueue.dupeDesc();
     _aidl_return->readFlagBitmask = 0x01;
     _aidl_return->writeFlagBitmask = 0x02;
@@ -317,31 +321,63 @@ int64_t bitsForEnum() {
  * https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/power/aidl/android/hardware/power
  */
 ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
-    static SupportInfo supportInfo = {.usesSessions = true,
-                                      .modes = 0b10001100,
-                                      .boosts = 0b0,
-                                      .sessionHints = 0b1100001111,
-                                      .sessionModes = 0b0011,
-                                      .sessionTags = 0b001111,
-                                      .compositionData =
-                                              {
-                                                      .isSupported = false,
-                                                      .disableGpuFences = false,
-                                                      .maxBatchSize = 1,
-                                                      .alwaysBatch = false,
-                                              },
-                                      .headroom = {
-                                              .isCpuSupported = true,
-                                              .isGpuSupported = true,
-                                              .cpuMinIntervalMillis = 1000,
-                                              .gpuMinIntervalMillis = 1000,
-                                              .cpuMinCalculationWindowMillis = 50,
-                                              .cpuMaxCalculationWindowMillis = CPU_MAX_DURATION_MS,
-                                              .gpuMinCalculationWindowMillis = 50,
-                                              .gpuMaxCalculationWindowMillis = GPU_MAX_DURATION_MS,
-                                              .cpuMaxTidCount = 5,
-                                      }};
-    // Copy the support object into the binder
+    int64_t supportedModes = (1LL << static_cast<int32_t>(Mode::SUSTAINED_PERFORMANCE)) |
+                             (1LL << static_cast<int32_t>(Mode::FIXED_PERFORMANCE)) |
+                             (1LL << static_cast<int32_t>(Mode::LAUNCH)) |
+                             (1LL << static_cast<int32_t>(Mode::INTERACTIVE));
+#ifdef TAP_TO_WAKE_NODE
+    supportedModes |= (1LL << static_cast<int32_t>(Mode::DOUBLE_TAP_TO_WAKE));
+#endif
+    if (is_expensive_rendering_supported()) {
+        supportedModes |= (1LL << static_cast<int32_t>(Mode::EXPENSIVE_RENDERING));
+    }
+
+    int64_t supportedBoosts = (1LL << static_cast<int32_t>(Boost::INTERACTION));
+
+    int64_t supportedSessionHints =
+            (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_UP)) |
+            (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_DOWN)) |
+            (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_RESET)) |
+            (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_RESUME)) |
+            (1LL << static_cast<int32_t>(SessionHint::POWER_EFFICIENCY)) |
+            (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_SPIKE));
+
+    int64_t supportedSessionModes =
+            (1LL << static_cast<int32_t>(SessionMode::POWER_EFFICIENCY)) |
+            (1LL << static_cast<int32_t>(SessionMode::GRAPHICS_PIPELINE));
+
+    int64_t supportedSessionTags =
+            (1LL << static_cast<int32_t>(SessionTag::OTHER)) |
+            (1LL << static_cast<int32_t>(SessionTag::SURFACEFLINGER)) |
+            (1LL << static_cast<int32_t>(SessionTag::HWUI)) |
+            (1LL << static_cast<int32_t>(SessionTag::GAME)) |
+            (1LL << static_cast<int32_t>(SessionTag::APP)) |
+            (1LL << static_cast<int32_t>(SessionTag::SYSUI));
+
+    SupportInfo supportInfo = {.usesSessions = true,
+                               .modes = supportedModes,
+                               .boosts = supportedBoosts,
+                               .sessionHints = supportedSessionHints,
+                               .sessionModes = supportedSessionModes,
+                               .sessionTags = supportedSessionTags,
+                               .compositionData =
+                                       {
+                                               .isSupported = false,
+                                               .disableGpuFences = false,
+                                               .maxBatchSize = 1,
+                                               .alwaysBatch = false,
+                                       },
+                               .headroom = {
+                                       .isCpuSupported = true,
+                                       .isGpuSupported = true,
+                                       .cpuMinIntervalMillis = 1000,
+                                       .gpuMinIntervalMillis = 1000,
+                                       .cpuMinCalculationWindowMillis = 50,
+                                       .cpuMaxCalculationWindowMillis = CPU_MAX_DURATION_MS,
+                                       .gpuMinCalculationWindowMillis = 50,
+                                       .gpuMaxCalculationWindowMillis = GPU_MAX_DURATION_MS,
+                                       .cpuMaxTidCount = 5,
+                               }};
     *_aidl_return = supportInfo;
     return ndk::ScopedAStatus::ok();
 }
