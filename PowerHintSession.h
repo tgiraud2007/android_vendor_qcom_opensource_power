@@ -9,21 +9,24 @@
 #include <aidl/android/hardware/power/BnPowerHintSession.h>
 #include <aidl/android/hardware/power/SessionHint.h>
 #include <aidl/android/hardware/power/SessionMode.h>
+#include <aidl/android/hardware/power/SessionTag.h>
 #include <aidl/android/hardware/power/WorkDuration.h>
+#include <cstdint>
+#include <memory>
 #include <mutex>
-#include <set>
-#include <unordered_map>
-
-enum LOAD_TYPE { LOAD_UP, LOAD_DOWN, LOAD_RESET, LOAD_RESUME };
+#include <vector>
 
 std::shared_ptr<aidl::android::hardware::power::IPowerHintSession> setPowerHintSession(
-        int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos);
+        int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds, int64_t durationNanos,
+        aidl::android::hardware::power::SessionTag tag =
+                aidl::android::hardware::power::SessionTag::OTHER);
 int64_t getSessionPreferredRate();
 
 class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintSession {
   public:
     explicit PowerHintSessionImpl(int32_t tgid, int32_t uid, const std::vector<int32_t>& threadIds,
-                                  int64_t durationNanos);
+                                  int64_t durationNanos,
+                                  aidl::android::hardware::power::SessionTag tag);
     ~PowerHintSessionImpl();
     ndk::ScopedAStatus updateTargetWorkDuration(int64_t targetDurationNanos) override;
     ndk::ScopedAStatus reportActualWorkDuration(
@@ -37,33 +40,30 @@ class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintS
                                bool enabled) override;
     ndk::ScopedAStatus getSessionConfig(
             aidl::android::hardware::power::SessionConfig* _aidl_return) override;
-    bool taskLoadBoost(int loadType);
-    void hintThreadPipeline();
-    void hintLowCpuUtil();
-    void releaseThreadPipeline();
-    void releaseLowCpuUtil();
-    void boostCpu();
-    void boostGpu();
 
   private:
-    int32_t mUid;
+    void applyUclampLocked(uint32_t uclampMin, int64_t staleTimeoutMs);
+    uint32_t maxUclampForTag() const;
+    int64_t staleTimeoutMsLocked() const;
+
+    std::mutex mLock;
+    int64_t mSessionId;
     int32_t mTgid;
+    int32_t mUid;
+    aidl::android::hardware::power::SessionTag mTag;
     std::vector<int32_t> mThreadIds;
-    std::vector<int32_t> mSupportedFps;
 
     bool mEnableDebug;
-    bool mEnableAdpf;
-    std::string mTopAppName;
-    int mMaxGraphicsPipelineThreads;
-    int mNumGraphicsPipelineThreads;
-    int mNumPowerEfficiencyThreads;
-    bool mGraphicsPipelineMode;
+    bool mClosed;
+    bool mActive;
     bool mPowerEfficiencyMode;
+    bool mGraphicsPipelineMode;
 
     int64_t mTargetWorkDurationNanos;
-    int64_t mThresholdNanos;
-    unsigned int mConsecutiveDownCount;
-    int mTLBHandle;
-    int mTLBoostSum;
+    double mIntegralError;
+    double mPreviousError;
+    bool mHasPreviousError;
+    int64_t mLastTimestampNanos;
+    uint32_t mLastUclamp;
 };
 #endif /* __POWERHINTSESSION__ */

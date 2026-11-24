@@ -55,6 +55,9 @@
 
 static struct hint_handles handles[NUM_HINTS];
 static int handleER = 0;
+static pthread_mutex_t er_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t fling_lock = PTHREAD_MUTEX_INITIALIZER;
+static int fling_handle = -1;
 
 static const char* fb_idle_paths[] = {"/sys/class/drm/card0/device/idle_state",
                                       "/sys/class/graphics/fb0/idle_state"};
@@ -105,7 +108,7 @@ int fb_idle_open(void) {
         if (fd >= 0)
             return fd;
     }
-    ALOGE("Unable to open fb idle state path (%d)", errno);
+    ALOGI("No fb idle state sysfs node (%d); using direct interaction boost", errno);
     return -1;
 }
 
@@ -366,6 +369,30 @@ void power_hint(power_hint_t hint, void* data) {
     }
 }
 
+void process_fling_hint(int duration_ms, int type) {
+    pthread_mutex_lock(&fling_lock);
+    if (duration_ms <= 0) {
+        if (release_boost(fling_handle)) {
+            fling_handle = -1;
+        }
+        pthread_mutex_unlock(&fling_lock);
+        return;
+    }
+
+    if (duration_ms < 50) duration_ms = 50;
+    if (duration_ms > 3000) duration_ms = 3000;
+
+    int scroll_type = (type == SCROLL_HORIZONTAL) ? SCROLL_HORIZONTAL : SCROLL_VERTICAL;
+    int new_handle = process_boost(VENDOR_HINT_SCROLL_BOOST, duration_ms, scroll_type);
+    if (CHECK_HANDLE(new_handle)) {
+        if (fling_handle != new_handle) {
+            release_boost(fling_handle);
+        }
+        fling_handle = new_handle;
+    }
+    pthread_mutex_unlock(&fling_lock);
+}
+
 bool is_expensive_rendering_supported() {
     char property[PROPERTY_VALUE_MAX];
     strlcpy(property, perf_get_property("vendor.perf.expensive_rendering", "0").value,
@@ -374,11 +401,16 @@ bool is_expensive_rendering_supported() {
 }
 
 void set_expensive_rendering(bool enabled) {
+    pthread_mutex_lock(&er_lock);
     if (enabled) {
-        handleER = perf_hint_enable(PERF_HINT_EXPENSIVE_RENDERING, 0);
+        if (handleER <= 0) {
+            handleER = perf_hint_enable(PERF_HINT_EXPENSIVE_RENDERING, 0);
+        }
     } else if (handleER > 0) {
         release_request(handleER);
+        handleER = 0;
     }
+    pthread_mutex_unlock(&er_lock);
 }
 
 int __attribute__((weak)) set_interactive_override(int on) {

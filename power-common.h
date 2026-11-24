@@ -54,6 +54,7 @@ enum INTERACTION_STATE {
 
 void power_init(void);
 void power_hint(power_hint_t hint, void* data);
+void process_fling_hint(int duration_ms, int type);
 bool is_expensive_rendering_supported();
 void set_expensive_rendering(bool enabled);
 void set_interactive(int on);
