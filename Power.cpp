@@ -221,7 +221,7 @@ ndk::ScopedAStatus Power::getCpuHeadroom(const CpuHeadroomParams& cpuHeadroomPar
     int headroom = send_perf_get_feedback_extn(VENDOR_FEEDBACK_CPU_HEADROOM, pkg, 2, args);
     if (headroom < 0) {
         LOG(ERROR) << "Failed to get CPU headroom";
-        return ndk::ScopedAStatus::ok();
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
     cpuHeadroomResult->set<CpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
     return ndk::ScopedAStatus::ok();
@@ -250,7 +250,7 @@ ndk::ScopedAStatus Power::getGpuHeadroom(const GpuHeadroomParams& gpuHeadroomPar
     int headroom = send_perf_get_feedback_extn(VENDOR_FEEDBACK_GPU_HEADROOM, pkg, 2, args);
     if (headroom < 0) {
         LOG(ERROR) << "Failed to get GPU headroom";
-        return ndk::ScopedAStatus::ok();
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
     }
     gpuHeadroomResult->set<GpuHeadroomResult::Tag::globalHeadroom>(static_cast<float>(headroom));
     return ndk::ScopedAStatus::ok();
@@ -368,8 +368,8 @@ ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
                                                .alwaysBatch = false,
                                        },
                                .headroom = {
-                                       .isCpuSupported = true,
-                                       .isGpuSupported = true,
+                                       .isCpuSupported = false,
+                                       .isGpuSupported = false,
                                        .cpuMinIntervalMillis = 1000,
                                        .gpuMinIntervalMillis = 1000,
                                        .cpuMinCalculationWindowMillis = 50,
