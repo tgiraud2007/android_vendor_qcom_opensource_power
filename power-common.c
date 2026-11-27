@@ -58,6 +58,15 @@ static int handleER = 0;
 static pthread_mutex_t er_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t fling_lock = PTHREAD_MUTEX_INITIALIZER;
 static int fling_handle = -1;
+static pthread_mutex_t gpu_hint_lock = PTHREAD_MUTEX_INITIALIZER;
+static int gpu_hint_handle = 0;
+static int gpu_hint_freq = 0;
+static struct timespec gpu_hint_ts = {0, 0};
+
+static const char* kDynamicFpsPath =
+        "/sys/devices/platform/soc/soc:qcom,dsi-display-primary/dynamic_fps";
+static pthread_t fps_tid;
+static pthread_once_t fps_once = PTHREAD_ONCE_INIT;
 
 static const char* fb_idle_paths[] = {"/sys/class/drm/card0/device/idle_state",
                                       "/sys/class/graphics/fb0/idle_state"};
@@ -75,7 +84,7 @@ static int mEventFd = 0;
 const int kWaitDuration = 100;            /* ms */
 const int kMaxLaunchDuration = 5000;      /* ms */
 const int kMaxInteractiveDuration = 5000; /* ms */
-const int kMinInteractiveDuration = 1000;  /* ms */
+const int kMinInteractiveDuration = 350;  /* ms */
 
 static struct timespec s_previous_boost_timespec;
 static int s_previous_duration = 0;
@@ -201,6 +210,73 @@ void* interaction_routine(void *vargp) {
     return NULL;
 }
 
+static int read_dynamic_fps(int fd) {
+    char buf[32];
+    ssize_t ret = pread(fd, buf, sizeof(buf) - 1, 0);
+    if (ret <= 0) return -1;
+    buf[ret] = '\0';
+    int fps = atoi(buf);
+    if (fps < 30 || fps > 240) return -1;
+    return fps;
+}
+
+static void* fps_sync_routine(void* vargp) {
+    int fd = -1;
+    for (int i = 0; i < 30; i++) {
+        fd = open(kDynamicFpsPath, O_RDONLY);
+        if (fd >= 0) break;
+        sleep(1);
+    }
+
+    if (fd < 0) {
+        ALOGW("Cannot open %s (%d); falling back to 120 Hz FPS hint", kDynamicFpsPath, errno);
+        sleep(12);
+        perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, 120);
+        return NULL;
+    }
+
+    int last_fps = read_dynamic_fps(fd);
+    if (last_fps < 0) last_fps = 120;
+    perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, last_fps);
+
+    struct pollfd pfd = {
+            .fd = fd,
+            .events = POLLPRI | POLLERR,
+            .revents = 0,
+    };
+
+    /*
+     * perfd applies a 10 s boot hysteresis after its initial 60 FPS fallback,
+     * so re-confirm the current refresh rate once after 12 s, then block
+     * indefinitely until sysfs_notify() signals a real FPS change.
+     */
+    int timeout_ms = 12000;
+    while (true) {
+        int rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            ALOGE("fps_sync poll error (%d)", errno);
+            break;
+        }
+
+        int fps = read_dynamic_fps(fd);
+        if (fps > 0 && (fps != last_fps || rc == 0)) {
+            last_fps = fps;
+            perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, fps);
+            ALOGI("Synced display FPS %d to perfd", fps);
+        }
+        timeout_ms = -1;
+    }
+
+    close(fd);
+    return NULL;
+}
+
+static void create_fps_sync_once(void) {
+    pthread_create(&fps_tid, NULL, fps_sync_routine, NULL);
+    pthread_detach(fps_tid);
+}
+
 static void create_once(void) {
     pthread_create(&tid, NULL, interaction_routine, NULL);
 }
@@ -212,6 +288,8 @@ void power_init() {
         handles[i].handle = 0;
         handles[i].ref_count = 0;
     }
+
+    pthread_once(&fps_once, create_fps_sync_once);
 
     pthread_mutex_lock(&interaction_lock);
     if (mState != INTERACTION_STATE_UNINITIALIZED) {
@@ -258,10 +336,10 @@ void process_interaction_hint(void* data) {
 
     elapsed_time = calc_timespan_us(s_previous_boost_timespec, cur_boost_timespec);
     if (mState == INTERACTION_STATE_UNINITIALIZED) {
-        // don't hint if it's been less than 250ms since last boost
+        // don't hint if it's been less than 200ms since last boost
         // also detect if we're doing anything resembling a fling
         // support additional boosting in case of flings
-        if (elapsed_time < 250000 && duration <= kMinInteractiveDuration) {
+        if (elapsed_time < 200000 && duration <= kMinInteractiveDuration) {
             pthread_mutex_unlock(&interaction_lock);
             return;
         }
@@ -391,6 +469,35 @@ void process_fling_hint(int duration_ms, int type) {
         fling_handle = new_handle;
     }
     pthread_mutex_unlock(&fling_lock);
+}
+
+void process_gpu_load_hint(int freq_mhz, int duration_ms) {
+    pthread_mutex_lock(&gpu_hint_lock);
+    if (freq_mhz <= 0 || duration_ms <= 0) {
+        if (release_boost(gpu_hint_handle)) {
+            gpu_hint_handle = 0;
+        }
+        gpu_hint_freq = 0;
+        pthread_mutex_unlock(&gpu_hint_lock);
+        return;
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long elapsed_us = calc_timespan_us(gpu_hint_ts, now);
+    if (CHECK_HANDLE(gpu_hint_handle) && elapsed_us < 50000 && freq_mhz <= gpu_hint_freq) {
+        pthread_mutex_unlock(&gpu_hint_lock);
+        return;
+    }
+
+    int opts[] = {GPU_MIN_FREQ, freq_mhz};
+    int new_handle = interaction_with_handle(gpu_hint_handle, duration_ms, 2, opts);
+    if (CHECK_HANDLE(new_handle)) {
+        gpu_hint_handle = new_handle;
+        gpu_hint_freq = freq_mhz;
+        gpu_hint_ts = now;
+    }
+    pthread_mutex_unlock(&gpu_hint_lock);
 }
 
 bool is_expensive_rendering_supported() {
