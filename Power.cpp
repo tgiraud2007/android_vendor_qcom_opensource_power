@@ -340,7 +340,11 @@ ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
             (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_RESET)) |
             (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_RESUME)) |
             (1LL << static_cast<int32_t>(SessionHint::POWER_EFFICIENCY)) |
-            (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_SPIKE));
+            (1LL << static_cast<int32_t>(SessionHint::GPU_LOAD_UP)) |
+            (1LL << static_cast<int32_t>(SessionHint::GPU_LOAD_DOWN)) |
+            (1LL << static_cast<int32_t>(SessionHint::GPU_LOAD_RESET)) |
+            (1LL << static_cast<int32_t>(SessionHint::CPU_LOAD_SPIKE)) |
+            (1LL << static_cast<int32_t>(SessionHint::GPU_LOAD_SPIKE));
 
     int64_t supportedSessionModes =
             (1LL << static_cast<int32_t>(SessionMode::POWER_EFFICIENCY)) |
