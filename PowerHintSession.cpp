@@ -6,6 +6,7 @@
 #define LOG_TAG "QTI PowerHAL"
 
 #include "PowerHintSession.h"
+#include "power-common.h"
 #include "utils.h"
 
 #include <android-base/logging.h>
@@ -59,25 +60,37 @@ struct sched_attr_local {
 };
 
 constexpr uint32_t kUclampScale = 1024;
-constexpr uint32_t kMaxSfUclampMin = 600;
-constexpr uint32_t kMaxAppUclampMin = 512;
+constexpr uint32_t kMaxSfUclampMin = 768;
+constexpr uint32_t kMaxAppUclampMin = 768;
 constexpr uint32_t kPipelineFloorUclamp = 128;
-constexpr uint32_t kLoadUpFloorUclamp = 320;
-constexpr uint32_t kLoadSpikeFloorUclamp = 512;
+constexpr uint32_t kLoadResetFloorUclamp = 320;
+constexpr uint32_t kLoadUpFloorUclamp = 384;
+constexpr uint32_t kLoadSpikeFloorUclamp = 576;
 constexpr uint32_t kLoadDownStepUclamp = 128;
 
-// PID constants modeled on Pixel power-libperfmgr (100us error units)
+constexpr int kGpuLoadUpFreqMhz = 364;
+constexpr int kGpuLoadUpDurationMs = 120;
+constexpr int kGpuLoadSpikeFreqMhz = 439;
+constexpr int kGpuLoadSpikeDurationMs = 150;
+
+// Incremental PID constants modeled on Pixel power-libperfmgr (100us error units)
 constexpr double kPidPo = 5.0;
 constexpr double kPidPu = 3.0;
 constexpr double kPidI = 0.001;
 constexpr double kPidIHigh = 512.0;
 constexpr double kPidILow = -120.0;
-constexpr double kPidDo = 500.0;
+constexpr double kPidDo = 300.0;
 constexpr double kPidDu = 0.0;
 constexpr double kIntegralMax = kPidIHigh / kPidI;
 constexpr double kIntegralMin = kPidILow / kPidI;
 
 constexpr int64_t kPreferredRateNs = 2000000L;  // 2 ms (supports up to 120+ Hz)
+
+int64_t nowMonotonicMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+}
 
 std::atomic<int64_t> sNextSessionId{1};
 
@@ -240,6 +253,66 @@ class UclampSessionManager {
     bool mWarnedPerm = false;
 };
 
+class GpuHintSessionManager {
+  public:
+    static GpuHintSessionManager& instance() {
+        static GpuHintSessionManager mgr;
+        return mgr;
+    }
+
+    void vote(const PowerHintSessionImpl* session, int freqMhz, int durationMs) {
+        std::lock_guard<std::mutex> lock(mLock);
+        const auto now = std::chrono::steady_clock::now();
+        if (freqMhz <= 0 || durationMs <= 0) {
+            if (mVotes.erase(session) == 0) {
+                return;
+            }
+        } else {
+            mVotes[session] = {freqMhz, now + std::chrono::milliseconds(durationMs)};
+        }
+        applyMaxVoteLocked(now);
+    }
+
+    void clearSession(const PowerHintSessionImpl* session) {
+        vote(session, 0, 0);
+    }
+
+  private:
+    struct GpuVote {
+        int freqMhz;
+        std::chrono::steady_clock::time_point expiry;
+    };
+
+    void applyMaxVoteLocked(std::chrono::steady_clock::time_point now) {
+        int maxFreq = 0;
+        int maxRemainingMs = 0;
+        for (auto it = mVotes.begin(); it != mVotes.end();) {
+            if (it->second.expiry <= now) {
+                it = mVotes.erase(it);
+                continue;
+            }
+            const int remMs = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(it->second.expiry - now)
+                            .count());
+            if (it->second.freqMhz > maxFreq ||
+                (it->second.freqMhz == maxFreq && remMs > maxRemainingMs)) {
+                maxFreq = it->second.freqMhz;
+                maxRemainingMs = remMs;
+            }
+            ++it;
+        }
+
+        if (maxFreq > 0 && maxRemainingMs > 0) {
+            process_gpu_load_hint(maxFreq, maxRemainingMs);
+        } else {
+            process_gpu_load_hint(0, 0);
+        }
+    }
+
+    std::mutex mLock;
+    std::unordered_map<const PowerHintSessionImpl*, GpuVote> mVotes;
+};
+
 }  // namespace
 
 std::shared_ptr<IPowerHintSession> setPowerHintSession(int32_t tgid, int32_t uid,
@@ -266,10 +339,12 @@ PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid,
       mPowerEfficiencyMode(false),
       mGraphicsPipelineMode(false),
       mTargetWorkDurationNanos(durationNanos > 0 ? durationNanos : -1),
+      mPidUclamp(0.0),
       mIntegralError(0.0),
       mPreviousError(0.0),
       mHasPreviousError(false),
       mLastTimestampNanos(0),
+      mLastUpdateMonotonicMs(0),
       mLastUclamp(0) {}
 
 PowerHintSessionImpl::~PowerHintSessionImpl() {
@@ -293,6 +368,7 @@ int64_t PowerHintSessionImpl::staleTimeoutMsLocked() const {
 
 void PowerHintSessionImpl::applyUclampLocked(uint32_t uclampMin, int64_t staleTimeoutMs) {
     mLastUclamp = uclampMin;
+    mLastUpdateMonotonicMs = nowMonotonicMs();
     UclampSessionManager::instance().updateSession(
             this, mThreadIds, uclampMin, std::chrono::milliseconds(staleTimeoutMs));
 }
@@ -324,64 +400,71 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(
     if (mClosed || !mActive || mTargetWorkDurationNanos <= 0) {
         return ndk::ScopedAStatus::ok();
     }
+    int64_t staleTimeoutMs = staleTimeoutMsLocked();
     if (mPowerEfficiencyMode) {
-        applyUclampLocked(0, staleTimeoutMsLocked());
+        mPidUclamp = 0.0;
+        applyUclampLocked(0, staleTimeoutMs);
         return ndk::ScopedAStatus::ok();
     }
 
-    double defaultDt =
+    uint32_t floorUclamp = mGraphicsPipelineMode ? kPipelineFloorUclamp : 0u;
+    uint32_t maxUclamp = maxUclampForTag();
+
+    // If the session went stale while idle, watchdog cleared our uclamp vote.
+    int64_t nowMs = nowMonotonicMs();
+    if (mLastUpdateMonotonicMs > 0 && (nowMs - mLastUpdateMonotonicMs) > staleTimeoutMs) {
+        mPidUclamp = static_cast<double>(floorUclamp);
+        mIntegralError = 0.0;
+        mHasPreviousError = false;
+    }
+
+    double dt =
             std::clamp(static_cast<double>(mTargetWorkDurationNanos) / 100000.0, 10.0, 1000.0);
-    double lastErr = 0.0;
-    double lastDeriv = 0.0;
-    bool hadSample = false;
+    double errSum = 0.0;
+    double derivSum = 0.0;
+    int sampleCount = 0;
 
     for (const auto& sample : in_durations) {
         int64_t actualNs =
                 (sample.cpuDurationNanos > 0) ? sample.cpuDurationNanos : sample.durationNanos;
         if (actualNs <= 0) continue;
 
-        double dt = defaultDt;
-        if (sample.timeStampNanos > 0 && mLastTimestampNanos > 0 &&
-            sample.timeStampNanos > mLastTimestampNanos) {
-            double rawDt = static_cast<double>(sample.timeStampNanos - mLastTimestampNanos) /
-                           100000.0;
-            if (rawDt >= 10.0 && rawDt <= 1000.0) {
-                dt = rawDt;
-            }
-        }
         if (sample.timeStampNanos > 0) {
             mLastTimestampNanos = sample.timeStampNanos;
         }
 
         double err = static_cast<double>(actualNs - mTargetWorkDurationNanos) / 100000.0;
+        errSum += err;
+        if (mHasPreviousError) {
+            derivSum += (err - mPreviousError);
+        }
         mIntegralError = std::clamp(mIntegralError + err * dt, kIntegralMin, kIntegralMax);
-        lastDeriv = mHasPreviousError ? ((err - mPreviousError) / dt) : 0.0;
         mPreviousError = err;
         mHasPreviousError = true;
-        lastErr = err;
-        hadSample = true;
+        sampleCount++;
     }
 
-    if (!hadSample) {
+    if (sampleCount == 0) {
         return ndk::ScopedAStatus::ok();
     }
 
-    double pOut = (lastErr > 0.0 ? kPidPo : kPidPu) * lastErr;
+    double avgErr = errSum / static_cast<double>(sampleCount);
+    double avgDeriv = derivSum / (dt * static_cast<double>(sampleCount));
+    double pOut = (avgErr > 0.0 ? kPidPo : kPidPu) * avgErr;
     double iOut = kPidI * mIntegralError;
-    double dOut = (lastDeriv > 0.0 ? kPidDo : kPidDu) * lastDeriv;
-    double rawOut = pOut + iOut + dOut;
+    double dOut = (avgDeriv > 0.0 ? kPidDo : kPidDu) * avgDeriv;
+    double delta = pOut + iOut + dOut;
 
-    uint32_t floorUclamp = mGraphicsPipelineMode ? kPipelineFloorUclamp : 0u;
-    uint32_t maxUclamp = maxUclampForTag();
-    uint32_t targetUclamp = static_cast<uint32_t>(
-            std::clamp(rawOut, static_cast<double>(floorUclamp), static_cast<double>(maxUclamp)));
+    mPidUclamp = std::clamp(mPidUclamp + delta, static_cast<double>(floorUclamp),
+                            static_cast<double>(maxUclamp));
+    uint32_t targetUclamp = static_cast<uint32_t>(mPidUclamp);
 
     if (mEnableDebug) {
         LOG(INFO) << "ADPF sid=" << mSessionId << " tag=" << static_cast<int32_t>(mTag)
-                  << " err=" << lastErr << " out=" << rawOut << " uclamp=" << targetUclamp;
+                  << " err=" << avgErr << " delta=" << delta << " uclamp=" << targetUclamp;
     }
 
-    applyUclampLocked(targetUclamp, staleTimeoutMsLocked());
+    applyUclampLocked(targetUclamp, staleTimeoutMs);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -389,10 +472,12 @@ ndk::ScopedAStatus PowerHintSessionImpl::pause() {
     std::lock_guard<std::mutex> lock(mLock);
     if (mClosed) return ndk::ScopedAStatus::ok();
     mActive = false;
+    mPidUclamp = 0.0;
     mIntegralError = 0.0;
     mHasPreviousError = false;
     mLastUclamp = 0;
     UclampSessionManager::instance().clearSession(this);
+    GpuHintSessionManager::instance().clearSession(this);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -408,8 +493,10 @@ ndk::ScopedAStatus PowerHintSessionImpl::close() {
     if (mClosed) return ndk::ScopedAStatus::ok();
     mClosed = true;
     mActive = false;
+    mPidUclamp = 0.0;
     mLastUclamp = 0;
     UclampSessionManager::instance().clearSession(this);
+    GpuHintSessionManager::instance().clearSession(this);
     mThreadIds.clear();
     return ndk::ScopedAStatus::ok();
 }
@@ -417,20 +504,22 @@ ndk::ScopedAStatus PowerHintSessionImpl::close() {
 ndk::ScopedAStatus PowerHintSessionImpl::sendHint(SessionHint hint) {
     std::lock_guard<std::mutex> lock(mLock);
     if (mClosed || !mActive) return ndk::ScopedAStatus::ok();
-    if (mPowerEfficiencyMode && hint != SessionHint::CPU_LOAD_RESET &&
-        hint != SessionHint::POWER_EFFICIENCY) {
+    if (mPowerEfficiencyMode && hint != SessionHint::POWER_EFFICIENCY) {
         return ndk::ScopedAStatus::ok();
     }
 
     uint32_t maxUclamp = maxUclampForTag();
+    int64_t staleTimeoutMs = staleTimeoutMsLocked();
     switch (hint) {
         case SessionHint::CPU_LOAD_UP: {
             uint32_t next = std::min(std::max(mLastUclamp, kLoadUpFloorUclamp), maxUclamp);
+            mPidUclamp = std::max(mPidUclamp, static_cast<double>(next));
             applyUclampLocked(next, 150);
             break;
         }
         case SessionHint::CPU_LOAD_SPIKE: {
             uint32_t next = std::min(std::max(mLastUclamp, kLoadSpikeFloorUclamp), maxUclamp);
+            mPidUclamp = std::max(mPidUclamp, static_cast<double>(next));
             applyUclampLocked(next, 150);
             break;
         }
@@ -438,20 +527,39 @@ ndk::ScopedAStatus PowerHintSessionImpl::sendHint(SessionHint hint) {
             uint32_t next = (mLastUclamp > kLoadDownStepUclamp)
                                     ? (mLastUclamp - kLoadDownStepUclamp)
                                     : 0u;
-            applyUclampLocked(next, staleTimeoutMsLocked());
+            mPidUclamp = static_cast<double>(next);
+            applyUclampLocked(next, staleTimeoutMs);
             break;
         }
         case SessionHint::CPU_LOAD_RESET:
-        case SessionHint::CPU_LOAD_RESUME:
-        case SessionHint::POWER_EFFICIENCY:
+        case SessionHint::CPU_LOAD_RESUME: {
+            // HWUI sends CPU_LOAD_RESET on the first frame after idle (scroll start):
+            // pre-boost instead of dropping uclamp to 0, matching Pixel power-libperfmgr.
             mIntegralError = 0.0;
             mHasPreviousError = false;
-            applyUclampLocked(0, staleTimeoutMsLocked());
+            uint32_t next = std::min(std::max(mLastUclamp, kLoadResetFloorUclamp), maxUclamp);
+            mPidUclamp = static_cast<double>(next);
+            applyUclampLocked(next, staleTimeoutMs);
+            break;
+        }
+        case SessionHint::POWER_EFFICIENCY:
+            mPidUclamp = 0.0;
+            mIntegralError = 0.0;
+            mHasPreviousError = false;
+            applyUclampLocked(0, staleTimeoutMs);
+            GpuHintSessionManager::instance().clearSession(this);
             break;
         case SessionHint::GPU_LOAD_UP:
+            GpuHintSessionManager::instance().vote(this, kGpuLoadUpFreqMhz, kGpuLoadUpDurationMs);
+            break;
+        case SessionHint::GPU_LOAD_SPIKE:
+            GpuHintSessionManager::instance().vote(this, kGpuLoadSpikeFreqMhz,
+                                                   kGpuLoadSpikeDurationMs);
+            break;
         case SessionHint::GPU_LOAD_DOWN:
         case SessionHint::GPU_LOAD_RESET:
-        case SessionHint::GPU_LOAD_SPIKE:
+            GpuHintSessionManager::instance().clearSession(this);
+            break;
         default:
             break;
     }
@@ -467,6 +575,7 @@ ndk::ScopedAStatus PowerHintSessionImpl::setThreads(const std::vector<int32_t>& 
     if (mClosed) return ndk::ScopedAStatus::ok();
     UclampSessionManager::instance().clearSession(this);
     mThreadIds = threadIds;
+    mPidUclamp = 0.0;
     mIntegralError = 0.0;
     mHasPreviousError = false;
     mLastUclamp = 0;
@@ -481,6 +590,7 @@ ndk::ScopedAStatus PowerHintSessionImpl::setMode(SessionMode mode, bool enabled)
             mPowerEfficiencyMode = enabled;
             if (enabled) {
                 applyUclampLocked(0, staleTimeoutMsLocked());
+                GpuHintSessionManager::instance().clearSession(this);
             }
             break;
         case SessionMode::GRAPHICS_PIPELINE:
