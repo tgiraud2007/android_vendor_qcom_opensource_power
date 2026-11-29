@@ -37,6 +37,7 @@
 
 #include "hint-data.h"
 #include "list.h"
+#include "performance.h"
 #include "power-common.h"
 #include "utils.h"
 
@@ -339,7 +340,9 @@ int perf_hint_enable_with_type(int hint_id, int duration, int type) {
     if (qcopt_handle) {
         if (perf_hint) {
             lock_handle = perf_hint(hint_id, NULL, duration, type);
-            if (lock_handle == -1) ALOGE("Failed to acquire lock.");
+            if (lock_handle == -1 && hint_id != VENDOR_HINT_FPS_UPDATE) {
+                ALOGE("Failed to acquire lock.");
+            }
         }
     }
     return lock_handle;
