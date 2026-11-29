@@ -42,6 +42,7 @@
 #include <pthread.h>
 
 #define LOG_TAG "QTI PowerHAL"
+#include <cutils/properties.h>
 #include <hardware/hardware.h>
 #include <hardware/power.h>
 #include <log/log.h>
@@ -540,6 +541,10 @@ void process_gpu_load_hint(int freq_mhz, int duration_ms) {
 
 bool is_expensive_rendering_supported() {
     char property[PROPERTY_VALUE_MAX];
+    if (property_get("vendor.perf.expensive_rendering", property, "0") > 0 &&
+        atoi(property) == 1) {
+        return true;
+    }
     strlcpy(property, perf_get_property("vendor.perf.expensive_rendering", "0").value,
             PROPERTY_VALUE_MAX);
     return atoi(property) == 1 ? true : false;
@@ -550,6 +555,10 @@ void set_expensive_rendering(bool enabled) {
     if (enabled) {
         if (handleER <= 0) {
             handleER = perf_hint_enable(PERF_HINT_EXPENSIVE_RENDERING, 0);
+            if (handleER <= 0) {
+                int opts[] = {GPU_MIN_FREQ, 364};
+                handleER = interaction_with_handle(0, 0, 2, opts);
+            }
         }
     } else if (handleER > 0) {
         release_request(handleER);
