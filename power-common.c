@@ -291,8 +291,12 @@ static void* fps_sync_routine(void* vargp) {
             int handle = perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, fps);
             last_fps = fps;
             if (handle > 0) {
+                if (!synced) {
+                    ALOGI("Synced display FPS %d to perfd", fps);
+                } else {
+                    ALOGV("Synced display FPS %d to perfd", fps);
+                }
                 synced = true;
-                ALOGI("Synced display FPS %d to perfd", fps);
             }
             if (post_boot) {
                 if (handle > 0 || synced || ++hot_retries >= 3) {
