@@ -43,6 +43,7 @@ class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintS
 
   private:
     void applyUclampLocked(uint32_t uclampMin, int64_t staleTimeoutMs);
+    void resetIfStaleLocked(int64_t staleTimeoutMs, uint32_t floorUclamp);
     uint32_t maxUclampForTag() const;
     int64_t staleTimeoutMsLocked() const;
 
