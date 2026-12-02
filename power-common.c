@@ -55,6 +55,9 @@
 #define MAX_LENGTH 64
 
 static struct hint_handles handles[NUM_HINTS];
+static pthread_mutex_t hint_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t launch_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t interactive_lock = PTHREAD_MUTEX_INITIALIZER;
 static int handleER = 0;
 static pthread_mutex_t er_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t fling_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -300,7 +303,7 @@ static void* fps_sync_routine(void* vargp) {
                 synced = true;
             }
             if (post_boot) {
-                if (handle > 0 || synced || ++hot_retries >= 3) {
+                if (handle > 0 || ++hot_retries >= 3) {
                     boot_confirmed = true;
                 }
             }
@@ -422,12 +425,14 @@ void process_activity_launch_hint(void* data) {
     static int launch_handle = -1;
     static int launch_mode = 0;
 
+    pthread_mutex_lock(&launch_lock);
     // release lock early if launch has finished
     if (!data) {
         if (release_boost(launch_handle)) {
             launch_handle = -1;
         }
         launch_mode = 0;
+        pthread_mutex_unlock(&launch_lock);
         return;
     }
 
@@ -436,10 +441,12 @@ void process_activity_launch_hint(void* data) {
                                                    kMaxLaunchDuration, LAUNCH_BOOST_V1);
         if (!CHECK_HANDLE(launch_handle)) {
             ALOGE("Failed to perform launch boost");
+            pthread_mutex_unlock(&launch_lock);
             return;
         }
         launch_mode = 1;
     }
+    pthread_mutex_unlock(&launch_lock);
 }
 
 int __attribute__((weak)) power_hint_override(power_hint_t hint, void* data) {
@@ -459,6 +466,7 @@ void power_hint(power_hint_t hint, void* data) {
         // fall through below, hints will fail if not defined in powerhint.xml
         case POWER_HINT_SUSTAINED_PERFORMANCE:
         case POWER_HINT_VIDEO_ENCODE:
+            pthread_mutex_lock(&hint_lock);
             if (data) {
                 if (handles[hint].ref_count == 0)
                     handles[hint].handle = perf_hint_enable((AOSP_DELTA + hint), 0);
@@ -474,6 +482,7 @@ void power_hint(power_hint_t hint, void* data) {
                     ALOGE("Lock for hint: %X was not acquired, cannot be released", hint);
                 }
             }
+            pthread_mutex_unlock(&hint_lock);
             break;
         case POWER_HINT_INTERACTION:
             process_interaction_hint(data);
@@ -524,14 +533,17 @@ void process_gpu_load_hint(int freq_mhz, int duration_ms) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     long long elapsed_us = calc_timespan_us(gpu_hint_ts, now);
-    if (CHECK_HANDLE(gpu_hint_handle) && elapsed_us < 50000 && freq_mhz <= gpu_hint_freq) {
+    if (CHECK_HANDLE(gpu_hint_handle) && elapsed_us < 50000 && freq_mhz == gpu_hint_freq) {
         pthread_mutex_unlock(&gpu_hint_lock);
         return;
     }
 
     int opts[] = {GPU_MIN_FREQ, freq_mhz};
-    int new_handle = interaction_with_handle(gpu_hint_handle, duration_ms, 2, opts);
+    int new_handle = interaction_with_handle(0, duration_ms, 2, opts);
     if (CHECK_HANDLE(new_handle)) {
+        if (gpu_hint_handle != new_handle) {
+            release_boost(gpu_hint_handle);
+        }
         gpu_hint_handle = new_handle;
         gpu_hint_freq = freq_mhz;
         gpu_hint_ts = now;
@@ -578,6 +590,7 @@ extern void power_set_interactive_ext(int on);
 void set_interactive(int on) {
     static int display_hint_sent;
 
+    pthread_mutex_lock(&interactive_lock);
     if (!on) {
         /* Send Display OFF hint to perf HAL */
         perf_hint_enable(VENDOR_HINT_DISPLAY_OFF, 0);
@@ -590,9 +603,13 @@ void set_interactive(int on) {
      * Ignore consecutive display-off hints
      * Consecutive display-on hints are already handled
      */
-    if (display_hint_sent && !on) return;
+    if (display_hint_sent && !on) {
+        pthread_mutex_unlock(&interactive_lock);
+        return;
+    }
 
     display_hint_sent = !on;
+    pthread_mutex_unlock(&interactive_lock);
 
 #ifdef SET_INTERACTIVE_EXT
     power_set_interactive_ext(on);
