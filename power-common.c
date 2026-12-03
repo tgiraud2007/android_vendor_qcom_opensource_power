@@ -220,7 +220,8 @@ static int read_dynamic_fps(int fd) {
     if (ret <= 0) return -1;
     buf[ret] = '\0';
     int fps = atoi(buf);
-    if (fps < 30 || fps > 240) return -1;
+    /* Ignore 30 Hz AOD/DOZE timings: perfd only models active 60..240 Hz modes. */
+    if (fps < 60 || fps > 240) return -1;
     return fps;
 }
 
@@ -241,15 +242,20 @@ static void* fps_sync_routine(void* vargp) {
         return NULL;
     }
 
-    int last_fps = read_dynamic_fps(fd);
-    if (last_fps < 0) last_fps = 120;
-    bool synced = perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, last_fps) > 0;
-    if (synced) ALOGI("Synced initial display FPS %d to perfd", last_fps);
+    int init_fps = read_dynamic_fps(fd);
+    if (init_fps < 0) init_fps = 120;
+    int last_fps = -1;
+    bool synced = perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, init_fps) > 0;
+    if (synced) {
+        last_fps = init_fps;
+        ALOGI("Synced initial display FPS %d to perfd", last_fps);
+    }
 
     struct timespec ts = {0, 0};
     clock_gettime(CLOCK_BOOTTIME, &ts);
     bool boot_confirmed = (ts.tv_sec >= 35 && synced);
     int hot_retries = 0;
+    int pending_retries = 0;
 
     struct pollfd pfd = {
             .fd = fd,
@@ -260,8 +266,9 @@ static void* fps_sync_routine(void* vargp) {
     /*
      * PowerHAL can start before perf-hal-service finishes TargetInit() (which
      * writes 60 FPS on boot). Retry every 2 s until perfd accepts the hint,
-     * and re-confirm once at boot uptime >= 35 s before blocking indefinitely
-     * on sysfs_notify() events.
+     * re-confirm once at boot uptime >= 35 s, and retry rejected runtime FPS
+     * updates across perfd's 10 s hysteresis window before blocking on
+     * sysfs_notify() events.
      */
     while (true) {
         int timeout_ms = -1;
@@ -275,6 +282,8 @@ static void* fps_sync_routine(void* vargp) {
             } else {
                 timeout_ms = 1000;
             }
+        } else if (pending_retries > 0) {
+            timeout_ms = 2000;
         }
 
         int rc = poll(&pfd, 1, timeout_ms);
@@ -285,24 +294,38 @@ static void* fps_sync_routine(void* vargp) {
         }
 
         int fps = read_dynamic_fps(fd);
-        if (fps <= 0) continue;
+        if (fps <= 0) {
+            pending_retries = 0;
+            continue;
+        }
 
         clock_gettime(CLOCK_BOOTTIME, &ts);
         bool post_boot = (ts.tv_sec >= 35);
-        bool need_send = (fps != last_fps) || !synced || (post_boot && !boot_confirmed);
+        bool fps_changed = (fps != last_fps);
+        bool need_send = fps_changed || !synced || (post_boot && !boot_confirmed);
+
+        if (!fps_changed) {
+            pending_retries = 0;
+        }
 
         if (need_send) {
             int handle = perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, fps);
-            last_fps = fps;
             if (handle > 0) {
+                last_fps = fps;
+                pending_retries = 0;
                 if (!synced) {
                     ALOGI("Synced display FPS %d to perfd", fps);
                 } else {
                     ALOGV("Synced display FPS %d to perfd", fps);
                 }
                 synced = true;
+            } else if (boot_confirmed && fps_changed) {
+                /* perfd enforces a 10 s hysteresis between FPS updates; retry up to 16 s. */
+                if (++pending_retries > 8) {
+                    pending_retries = 0;
+                }
             }
-            if (post_boot) {
+            if (post_boot && !boot_confirmed) {
                 if (handle > 0 || ++hot_retries >= 3) {
                     boot_confirmed = true;
                 }
