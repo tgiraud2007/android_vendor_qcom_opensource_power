@@ -61,7 +61,6 @@ class PowerHintSessionImpl : public aidl::android::hardware::power::BnPowerHintS
     bool mGraphicsPipelineMode;
 
     int64_t mTargetWorkDurationNanos;
-    double mPidUclamp;
     double mIntegralError;
     double mPreviousError;
     bool mHasPreviousError;
