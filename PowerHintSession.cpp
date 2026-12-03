@@ -74,13 +74,16 @@ constexpr int kGpuLoadUpDurationMs = 120;
 constexpr int kGpuLoadSpikeFreqMhz = 439;
 constexpr int kGpuLoadSpikeDurationMs = 150;
 
-// Incremental accumulator PID constants modeled on Pixel power-libperfmgr
-// (100us error units). Because mPidUclamp += delta already integrates error,
-// keep I-gain disabled (like production Pixel configs) to avoid double
-// integration and windup in both directions.
-constexpr double kPidPo = 5.0;
-constexpr double kPidPu = 3.0;
-constexpr double kPidDo = 300.0;
+// Positional PID constants in millisecond error units (uclamp_min = I + P + D):
+// - I accumulates per reported frame (asymmetric ramp-up / decay, clamped to
+//   [0, maxUclamp]) so batches of N frames integrate all N samples without 1/N
+//   attenuation and steady workloads hold their floor without double-integrating P.
+// - P and D respond directly to the latest frame error and frame-to-frame jump.
+constexpr double kPidPo = 50.0;
+constexpr double kPidPu = 25.0;
+constexpr double kPidIo = 18.0;
+constexpr double kPidIu = 8.0;
+constexpr double kPidDo = 25.0;
 constexpr double kPidDu = 0.0;
 
 constexpr int64_t kPreferredRateNs = 2000000L;  // 2 ms (supports up to 120+ Hz)
@@ -338,7 +341,6 @@ PowerHintSessionImpl::PowerHintSessionImpl(int32_t tgid, int32_t uid,
       mPowerEfficiencyMode(false),
       mGraphicsPipelineMode(false),
       mTargetWorkDurationNanos(durationNanos > 0 ? durationNanos : -1),
-      mPidUclamp(0.0),
       mIntegralError(0.0),
       mPreviousError(0.0),
       mHasPreviousError(false),
@@ -375,7 +377,6 @@ void PowerHintSessionImpl::applyUclampLocked(uint32_t uclampMin, int64_t staleTi
 void PowerHintSessionImpl::resetIfStaleLocked(int64_t staleTimeoutMs, uint32_t floorUclamp) {
     int64_t nowMs = nowMonotonicMs();
     if (mLastUpdateMonotonicMs > 0 && (nowMs - mLastUpdateMonotonicMs) > staleTimeoutMs) {
-        mPidUclamp = static_cast<double>(floorUclamp);
         mLastUclamp = floorUclamp;
         mIntegralError = 0.0;
         mHasPreviousError = false;
@@ -411,7 +412,8 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(
     }
     int64_t staleTimeoutMs = staleTimeoutMsLocked();
     if (mPowerEfficiencyMode) {
-        mPidUclamp = 0.0;
+        mIntegralError = 0.0;
+        mHasPreviousError = false;
         applyUclampLocked(0, staleTimeoutMs);
         return ndk::ScopedAStatus::ok();
     }
@@ -422,10 +424,8 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(
     // If the session went stale while idle, watchdog cleared our uclamp vote.
     resetIfStaleLocked(staleTimeoutMs, floorUclamp);
 
-    double dt =
-            std::clamp(static_cast<double>(mTargetWorkDurationNanos) / 100000.0, 10.0, 1000.0);
-    double errSum = 0.0;
-    double derivSum = 0.0;
+    double lastErrMs = 0.0;
+    double lastDerivMs = 0.0;
     int sampleCount = 0;
 
     for (const auto& sample : in_durations) {
@@ -437,13 +437,17 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(
             mLastTimestampNanos = sample.timeStampNanos;
         }
 
-        double err = static_cast<double>(actualNs - mTargetWorkDurationNanos) / 100000.0;
-        errSum += err;
+        double errMs = static_cast<double>(actualNs - mTargetWorkDurationNanos) / 1000000.0;
+        mIntegralError = std::clamp(mIntegralError + (errMs > 0.0 ? kPidIo : kPidIu) * errMs, 0.0,
+                                    static_cast<double>(maxUclamp));
         if (mHasPreviousError) {
-            derivSum += (err - mPreviousError);
+            lastDerivMs = errMs - mPreviousError;
+        } else {
+            lastDerivMs = 0.0;
         }
-        mPreviousError = err;
+        mPreviousError = errMs;
         mHasPreviousError = true;
+        lastErrMs = errMs;
         sampleCount++;
     }
 
@@ -451,19 +455,16 @@ ndk::ScopedAStatus PowerHintSessionImpl::reportActualWorkDuration(
         return ndk::ScopedAStatus::ok();
     }
 
-    double avgErr = errSum / static_cast<double>(sampleCount);
-    double avgDeriv = derivSum / (dt * static_cast<double>(sampleCount));
-    double pOut = (avgErr > 0.0 ? kPidPo : kPidPu) * avgErr;
-    double dOut = (avgDeriv > 0.0 ? kPidDo : kPidDu) * avgDeriv;
-    double delta = pOut + dOut;
-
-    mPidUclamp = std::clamp(mPidUclamp + delta, static_cast<double>(floorUclamp),
-                            static_cast<double>(maxUclamp));
-    uint32_t targetUclamp = static_cast<uint32_t>(mPidUclamp);
+    double pOut = (lastErrMs > 0.0 ? kPidPo : kPidPu) * lastErrMs;
+    double dOut = (lastDerivMs > 0.0 ? kPidDo : kPidDu) * lastDerivMs;
+    double pidOut = std::clamp(mIntegralError + pOut + dOut, static_cast<double>(floorUclamp),
+                               static_cast<double>(maxUclamp));
+    uint32_t targetUclamp = static_cast<uint32_t>(pidOut);
 
     if (mEnableDebug) {
         LOG(INFO) << "ADPF sid=" << mSessionId << " tag=" << static_cast<int32_t>(mTag)
-                  << " err=" << avgErr << " delta=" << delta << " uclamp=" << targetUclamp;
+                  << " errMs=" << lastErrMs << " i=" << mIntegralError << " p=" << pOut
+                  << " d=" << dOut << " uclamp=" << targetUclamp;
     }
 
     applyUclampLocked(targetUclamp, staleTimeoutMs);
@@ -474,7 +475,6 @@ ndk::ScopedAStatus PowerHintSessionImpl::pause() {
     std::lock_guard<std::mutex> lock(mLock);
     if (mClosed) return ndk::ScopedAStatus::ok();
     mActive = false;
-    mPidUclamp = 0.0;
     mIntegralError = 0.0;
     mHasPreviousError = false;
     mLastUclamp = 0;
@@ -495,7 +495,7 @@ ndk::ScopedAStatus PowerHintSessionImpl::close() {
     if (mClosed) return ndk::ScopedAStatus::ok();
     mClosed = true;
     mActive = false;
-    mPidUclamp = 0.0;
+    mIntegralError = 0.0;
     mLastUclamp = 0;
     UclampSessionManager::instance().clearSession(this);
     GpuHintSessionManager::instance().clearSession(this);
@@ -517,21 +517,21 @@ ndk::ScopedAStatus PowerHintSessionImpl::sendHint(SessionHint hint) {
     switch (hint) {
         case SessionHint::CPU_LOAD_UP: {
             uint32_t next = std::min(std::max(mLastUclamp, kLoadUpFloorUclamp), maxUclamp);
-            mPidUclamp = std::max(mPidUclamp, static_cast<double>(next));
-            applyUclampLocked(next, 150);
+            mIntegralError = std::max(mIntegralError, static_cast<double>(next));
+            applyUclampLocked(next, staleTimeoutMs);
             break;
         }
         case SessionHint::CPU_LOAD_SPIKE: {
             uint32_t next = std::min(std::max(mLastUclamp, kLoadSpikeFloorUclamp), maxUclamp);
-            mPidUclamp = std::max(mPidUclamp, static_cast<double>(next));
-            applyUclampLocked(next, 150);
+            mIntegralError = std::max(mIntegralError, static_cast<double>(next));
+            applyUclampLocked(next, staleTimeoutMs);
             break;
         }
         case SessionHint::CPU_LOAD_DOWN: {
             uint32_t next = (mLastUclamp > kLoadDownStepUclamp)
                                     ? (mLastUclamp - kLoadDownStepUclamp)
                                     : 0u;
-            mPidUclamp = static_cast<double>(next);
+            mIntegralError = static_cast<double>(next);
             applyUclampLocked(next, staleTimeoutMs);
             break;
         }
@@ -539,15 +539,13 @@ ndk::ScopedAStatus PowerHintSessionImpl::sendHint(SessionHint hint) {
         case SessionHint::CPU_LOAD_RESUME: {
             // HWUI sends CPU_LOAD_RESET on the first frame after idle (scroll start):
             // pre-boost instead of dropping uclamp to 0, matching Pixel power-libperfmgr.
-            mIntegralError = 0.0;
             mHasPreviousError = false;
             uint32_t next = std::min(std::max(mLastUclamp, kLoadResetFloorUclamp), maxUclamp);
-            mPidUclamp = static_cast<double>(next);
+            mIntegralError = static_cast<double>(next);
             applyUclampLocked(next, staleTimeoutMs);
             break;
         }
         case SessionHint::POWER_EFFICIENCY:
-            mPidUclamp = 0.0;
             mIntegralError = 0.0;
             mHasPreviousError = false;
             applyUclampLocked(0, staleTimeoutMs);
@@ -579,7 +577,6 @@ ndk::ScopedAStatus PowerHintSessionImpl::setThreads(const std::vector<int32_t>& 
     if (mClosed) return ndk::ScopedAStatus::ok();
     UclampSessionManager::instance().clearSession(this);
     mThreadIds = threadIds;
-    mPidUclamp = 0.0;
     mIntegralError = 0.0;
     mHasPreviousError = false;
     mLastUclamp = 0;
@@ -593,7 +590,6 @@ ndk::ScopedAStatus PowerHintSessionImpl::setMode(SessionMode mode, bool enabled)
         case SessionMode::POWER_EFFICIENCY:
             mPowerEfficiencyMode = enabled;
             if (enabled) {
-                mPidUclamp = 0.0;
                 mIntegralError = 0.0;
                 mHasPreviousError = false;
                 applyUclampLocked(0, staleTimeoutMsLocked());

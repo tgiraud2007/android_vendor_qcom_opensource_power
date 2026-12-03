@@ -52,19 +52,14 @@ static const char* pkg = "QTI PowerHAL";
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/strings.h>
-#include <fmq/AidlMessageQueue.h>
-#include <fmq/EventFlag.h>
 #include <thread>
 
 #include <aidl/android/hardware/power/BnPower.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 
-using ::aidl::android::hardware::common::fmq::MQDescriptor;
-using ::aidl::android::hardware::common::fmq::SynchronizedReadWrite;
 using ::aidl::android::hardware::power::BnPower;
 using ::aidl::android::hardware::power::Boost;
-using ::aidl::android::hardware::power::ChannelMessage;
 using ::aidl::android::hardware::power::CompositionData;
 using ::aidl::android::hardware::power::CompositionUpdate;
 using ::aidl::android::hardware::power::IPower;
@@ -72,7 +67,6 @@ using ::aidl::android::hardware::power::Mode;
 using ::aidl::android::hardware::power::SessionHint;
 using ::aidl::android::hardware::power::SessionMode;
 using ::aidl::android::hardware::power::SessionTag;
-using ::android::AidlMessageQueue;
 
 using ::ndk::ScopedAStatus;
 using ::ndk::SharedRefBase;
@@ -139,7 +133,7 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
             break;
         case Mode::SUSTAINED_PERFORMANCE:
         case Mode::FIXED_PERFORMANCE:
-            power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, NULL);
+            power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, enabled ? &enabled : NULL);
             break;
         default:
             LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";
@@ -290,17 +284,12 @@ ndk::ScopedAStatus Power::createHintSessionWithConfig(
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig* _aidl_return) {
-    static AidlMessageQueue<ChannelMessage, SynchronizedReadWrite> stubQueue{20, true};
-    _aidl_return->channelDescriptor = stubQueue.dupeDesc();
-    _aidl_return->readFlagBitmask = 0x01;
-    _aidl_return->writeFlagBitmask = 0x02;
-    _aidl_return->eventFlagDescriptor = std::nullopt;
-    return ndk::ScopedAStatus::ok();
+ndk::ScopedAStatus Power::getSessionChannel(int32_t, int32_t, ChannelConfig*) {
+    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
 ndk::ScopedAStatus Power::closeSessionChannel(int32_t, int32_t) {
-    return ndk::ScopedAStatus::ok();
+    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 }
 
 ndk::ScopedAStatus Power::getHintSessionPreferredRate(int64_t* outNanoseconds) {
