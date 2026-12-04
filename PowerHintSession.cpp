@@ -142,14 +142,22 @@ class UclampSessionManager {
             return;
         }
 
+        if (uclampMin > 0) {
+            uclampMin = std::clamp<uint32_t>(((uclampMin + 8u) / 16u) * 16u, 16u, kUclampScale);
+        }
+
         for (int32_t tid : tids) {
             if (tid <= 0) continue;
             mTidVotes[tid][session] = uclampMin;
             applyEffectiveVoteLocked(tid);
         }
 
-        mSessionExpiry[session] = std::chrono::steady_clock::now() + staleTimeout;
-        mCv.notify_one();
+        const bool wasEmpty = mSessionExpiry.empty();
+        const auto expiry = std::chrono::steady_clock::now() + staleTimeout;
+        mSessionExpiry[session] = expiry;
+        if (wasEmpty || expiry < mNextWakeup) {
+            mCv.notify_one();
+        }
     }
 
     void clearSession(PowerHintSessionImpl* session) {
@@ -221,6 +229,7 @@ class UclampSessionManager {
         std::unique_lock<std::mutex> lock(mLock);
         while (true) {
             if (mSessionExpiry.empty()) {
+                mNextWakeup = std::chrono::steady_clock::time_point::max();
                 mCv.wait(lock, [this] { return !mSessionExpiry.empty(); });
             }
 
@@ -241,7 +250,10 @@ class UclampSessionManager {
             }
 
             if (!mSessionExpiry.empty() && earliest != std::chrono::steady_clock::time_point::max()) {
+                mNextWakeup = earliest;
                 mCv.wait_until(lock, earliest);
+            } else {
+                mNextWakeup = std::chrono::steady_clock::time_point::max();
             }
         }
     }
@@ -252,6 +264,8 @@ class UclampSessionManager {
     std::unordered_map<int32_t, std::unordered_map<PowerHintSessionImpl*, uint32_t>> mTidVotes;
     std::unordered_map<int32_t, uint32_t> mLastApplied;
     std::unordered_map<PowerHintSessionImpl*, std::chrono::steady_clock::time_point> mSessionExpiry;
+    std::chrono::steady_clock::time_point mNextWakeup =
+            std::chrono::steady_clock::time_point::max();
     bool mWarnedPerm = false;
 };
 
