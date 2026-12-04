@@ -125,6 +125,16 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
         case Mode::EXPENSIVE_RENDERING:
             set_expensive_rendering(enabled);
             break;
+        case Mode::GAME:
+            if (!::android::base::WriteStringToFile(
+                        enabled ? "23" : "0",
+                        "/sys/devices/virtual/thermal/thermal_message/sconfig", true)) {
+                PLOG(WARNING) << "Failed to update thermal sconfig for Mode::GAME=" << enabled;
+            }
+            break;
+        case Mode::GAME_LOADING:
+            process_game_loading_hint(enabled);
+            break;
         case Mode::LAUNCH:
             power_hint(POWER_HINT_LAUNCH, enabled ? &enabled : NULL);
             break;
@@ -160,6 +170,8 @@ ndk::ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
 #ifdef TAP_TO_WAKE_NODE
         case Mode::DOUBLE_TAP_TO_WAKE:
 #endif
+        case Mode::GAME:
+        case Mode::GAME_LOADING:
         case Mode::LAUNCH:
         case Mode::INTERACTIVE:
         case Mode::SUSTAINED_PERFORMANCE:
@@ -312,6 +324,8 @@ int64_t bitsForEnum() {
 ndk::ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
     int64_t supportedModes = (1LL << static_cast<int32_t>(Mode::SUSTAINED_PERFORMANCE)) |
                              (1LL << static_cast<int32_t>(Mode::FIXED_PERFORMANCE)) |
+                             (1LL << static_cast<int32_t>(Mode::GAME)) |
+                             (1LL << static_cast<int32_t>(Mode::GAME_LOADING)) |
                              (1LL << static_cast<int32_t>(Mode::LAUNCH)) |
                              (1LL << static_cast<int32_t>(Mode::INTERACTIVE));
 #ifdef TAP_TO_WAKE_NODE

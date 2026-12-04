@@ -574,6 +574,29 @@ void process_gpu_load_hint(int freq_mhz, int duration_ms) {
     pthread_mutex_unlock(&gpu_hint_lock);
 }
 
+static pthread_mutex_t game_loading_lock = PTHREAD_MUTEX_INITIALIZER;
+static int game_loading_handle = -1;
+
+void process_game_loading_hint(bool enabled) {
+    pthread_mutex_lock(&game_loading_lock);
+    if (!enabled) {
+        if (release_boost(game_loading_handle)) {
+            game_loading_handle = -1;
+        }
+        pthread_mutex_unlock(&game_loading_lock);
+        return;
+    }
+
+    int new_handle = process_boost(VENDOR_HINT_FIRST_LAUNCH_BOOST, 2000, 6);
+    if (CHECK_HANDLE(new_handle)) {
+        if (game_loading_handle != new_handle) {
+            release_boost(game_loading_handle);
+        }
+        game_loading_handle = new_handle;
+    }
+    pthread_mutex_unlock(&game_loading_lock);
+}
+
 bool is_expensive_rendering_supported() {
     char property[PROPERTY_VALUE_MAX];
     if (property_get("vendor.perf.expensive_rendering", property, "0") > 0 &&
