@@ -82,7 +82,7 @@ constexpr int kGpuLoadSpikeDurationMs = 150;
 constexpr double kPidPo = 50.0;
 constexpr double kPidPu = 25.0;
 constexpr double kPidIo = 18.0;
-constexpr double kPidIu = 8.0;
+constexpr double kPidIu = 4.0;
 constexpr double kPidDo = 25.0;
 constexpr double kPidDu = 0.0;
 
