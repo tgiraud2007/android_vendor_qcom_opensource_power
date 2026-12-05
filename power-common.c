@@ -88,7 +88,7 @@ static int mEventFd = 0;
 const int kWaitDuration = 100;            /* ms */
 const int kMaxLaunchDuration = 5000;      /* ms */
 const int kMaxInteractiveDuration = 5000; /* ms */
-const int kMinInteractiveDuration = 350;  /* ms */
+const int kMinInteractiveDuration = 450;  /* ms */
 
 static struct timespec s_previous_boost_timespec;
 static int s_previous_duration = 0;
@@ -407,10 +407,10 @@ void process_interaction_hint(void* data) {
 
     elapsed_time = calc_timespan_us(s_previous_boost_timespec, cur_boost_timespec);
     if (mState == INTERACTION_STATE_UNINITIALIZED) {
-        // don't hint if it's been less than 200ms since last boost
+        // don't hint if it's been less than 100ms since last boost
         // also detect if we're doing anything resembling a fling
         // support additional boosting in case of flings
-        if (elapsed_time < 200000 && duration <= kMinInteractiveDuration) {
+        if (elapsed_time < 100000 && duration <= kMinInteractiveDuration) {
             pthread_mutex_unlock(&interaction_lock);
             return;
         }

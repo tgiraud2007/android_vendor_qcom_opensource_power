@@ -127,7 +127,7 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
             break;
         case Mode::GAME:
             if (!::android::base::WriteStringToFile(
-                        enabled ? "23" : "0",
+                        enabled ? "23" : "30",
                         "/sys/devices/virtual/thermal/thermal_message/sconfig", true)) {
                 PLOG(WARNING) << "Failed to update thermal sconfig for Mode::GAME=" << enabled;
             }
