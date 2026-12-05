@@ -339,7 +339,14 @@ int perf_hint_enable_with_type(int hint_id, int duration, int type) {
 
     if (qcopt_handle) {
         if (perf_hint) {
-            lock_handle = perf_hint(hint_id, NULL, duration, type);
+            /*
+             * Pass non-empty pkg ("QTI PowerHAL"), matching perf_hint_enable().
+             * Passing NULL leaves usrdata_str empty (""), which causes Xiaomi's
+             * CustPerfDataStore::GetCustBoostConfig() strstr(Applist, "") check
+             * to match perfboostselection.xml on every scroll/launch hint and
+             * bypass perfboostsconfig.xml 120 Hz CPU/GPU boosts.
+             */
+            lock_handle = perf_hint(hint_id, pkg, duration, type);
             if (lock_handle == -1 && hint_id != VENDOR_HINT_FPS_UPDATE) {
                 ALOGE("Failed to acquire lock.");
             }
