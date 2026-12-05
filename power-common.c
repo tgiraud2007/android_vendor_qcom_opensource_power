@@ -255,7 +255,6 @@ static void* fps_sync_routine(void* vargp) {
     clock_gettime(CLOCK_BOOTTIME, &ts);
     bool boot_confirmed = (ts.tv_sec >= 35 && synced);
     int hot_retries = 0;
-    int pending_retries = 0;
 
     struct pollfd pfd = {
             .fd = fd,
@@ -265,10 +264,18 @@ static void* fps_sync_routine(void* vargp) {
 
     /*
      * PowerHAL can start before perf-hal-service finishes TargetInit() (which
-     * writes 60 FPS on boot). Retry every 2 s until perfd accepts the hint,
-     * re-confirm once at boot uptime >= 35 s, and retry rejected runtime FPS
-     * updates across perfd's 10 s hysteresis window before blocking on
+     * writes 60 FPS on boot). Retry every 2 s until perfd accepts the hint and
+     * re-confirm once at boot uptime >= 35 s before blocking indefinitely on
      * sysfs_notify() events.
+     *
+     * Note on perfd FpsUpdatePreAction() return semantics:
+     * - Up-switches (e.g. 60 -> 120) cancel any pending down-switch timer and
+     *   update perfd immediately (handle > 0).
+     * - Down-switches (e.g. 120 -> 60) arm perfd's internal 10 s hysteresis
+     *   timer and return -3 (handle <= 0), and equal-FPS hints also return -3.
+     * Once synced, always record last_fps = fps on every send without retrying
+     * so a subsequent 60 -> 120 transition always fires and cancels the timer
+     * (or restores 120 Hz after the timer has switched perfd to 60 Hz).
      */
     while (true) {
         int timeout_ms = -1;
@@ -282,8 +289,6 @@ static void* fps_sync_routine(void* vargp) {
             } else {
                 timeout_ms = 1000;
             }
-        } else if (pending_retries > 0) {
-            timeout_ms = 2000;
         }
 
         int rc = poll(&pfd, 1, timeout_ms);
@@ -295,7 +300,6 @@ static void* fps_sync_routine(void* vargp) {
 
         int fps = read_dynamic_fps(fd);
         if (fps <= 0) {
-            pending_retries = 0;
             continue;
         }
 
@@ -304,30 +308,32 @@ static void* fps_sync_routine(void* vargp) {
         bool fps_changed = (fps != last_fps);
         bool need_send = fps_changed || !synced || (post_boot && !boot_confirmed);
 
-        if (!fps_changed) {
-            pending_retries = 0;
-        }
-
         if (need_send) {
             int handle = perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, fps);
             if (handle > 0) {
                 last_fps = fps;
-                pending_retries = 0;
                 if (!synced) {
                     ALOGI("Synced display FPS %d to perfd", fps);
                 } else {
                     ALOGV("Synced display FPS %d to perfd", fps);
                 }
                 synced = true;
-            } else if (boot_confirmed && fps_changed) {
-                /* perfd enforces a 10 s hysteresis between FPS updates; retry up to 16 s. */
-                if (++pending_retries > 8) {
-                    pending_retries = 0;
-                }
+            } else if (synced) {
+                /*
+                 * Down-switch (timer armed) or equal-FPS no-op: record the
+                 * display FPS sent so the next transition (e.g. 60 -> 120) is
+                 * not suppressed by a stale last_fps.
+                 */
+                last_fps = fps;
             }
             if (post_boot && !boot_confirmed) {
                 if (handle > 0 || ++hot_retries >= 3) {
                     boot_confirmed = true;
+                    if (!synced) {
+                        /* Booting at 60 Hz matches perfd's default and returns -3. */
+                        synced = true;
+                        last_fps = fps;
+                    }
                 }
             }
         }
