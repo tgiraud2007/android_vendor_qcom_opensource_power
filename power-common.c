@@ -63,6 +63,9 @@ static int handleER = 0;
 static pthread_mutex_t er_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t fling_lock = PTHREAD_MUTEX_INITIALIZER;
 static int fling_handle = -1;
+static struct timespec fling_ts = {0, 0};
+static int fling_duration_ms = 0;
+static int fling_type = SCROLL_VERTICAL;
 static pthread_mutex_t gpu_hint_lock = PTHREAD_MUTEX_INITIALIZER;
 static int gpu_hint_handle = 0;
 static int gpu_hint_freq = 0;
@@ -215,6 +218,75 @@ void* interaction_routine(void *vargp) {
     return NULL;
 }
 
+static void refresh_interaction_boost_on_fps_up(void) {
+    pthread_mutex_lock(&interaction_lock);
+    if (mState != INTERACTION_STATE_UNINITIALIZED ||
+        !CHECK_HANDLE(prev_interaction_handle) || s_previous_duration <= 0) {
+        pthread_mutex_unlock(&interaction_lock);
+        return;
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long elapsed_ms = calc_timespan_us(s_previous_boost_timespec, now) / 1000;
+    if (elapsed_ms < 0 || elapsed_ms >= s_previous_duration) {
+        pthread_mutex_unlock(&interaction_lock);
+        return;
+    }
+
+    int remaining_ms = (int)(s_previous_duration - elapsed_ms);
+    if (remaining_ms < 50) {
+        pthread_mutex_unlock(&interaction_lock);
+        return;
+    }
+    if (remaining_ms > kMaxInteractiveDuration) {
+        remaining_ms = kMaxInteractiveDuration;
+    }
+
+    int new_handle = process_boost(VENDOR_HINT_SCROLL_BOOST, remaining_ms, SCROLL_VERTICAL);
+    if (CHECK_HANDLE(new_handle)) {
+        if (new_handle != prev_interaction_handle) {
+            release_boost(prev_interaction_handle);
+        }
+        prev_interaction_handle = new_handle;
+    }
+    pthread_mutex_unlock(&interaction_lock);
+}
+
+static void refresh_fling_boost_on_fps_up(void) {
+    pthread_mutex_lock(&fling_lock);
+    if (!CHECK_HANDLE(fling_handle) || fling_duration_ms <= 0) {
+        pthread_mutex_unlock(&fling_lock);
+        return;
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long elapsed_ms = calc_timespan_us(fling_ts, now) / 1000;
+    if (elapsed_ms < 0 || elapsed_ms >= fling_duration_ms) {
+        pthread_mutex_unlock(&fling_lock);
+        return;
+    }
+
+    int remaining_ms = (int)(fling_duration_ms - elapsed_ms);
+    if (remaining_ms < 50) {
+        pthread_mutex_unlock(&fling_lock);
+        return;
+    }
+    if (remaining_ms > 3000) {
+        remaining_ms = 3000;
+    }
+
+    int new_handle = process_boost(VENDOR_HINT_SCROLL_BOOST, remaining_ms, fling_type);
+    if (CHECK_HANDLE(new_handle)) {
+        if (new_handle != fling_handle) {
+            release_boost(fling_handle);
+        }
+        fling_handle = new_handle;
+    }
+    pthread_mutex_unlock(&fling_lock);
+}
+
 static int read_dynamic_fps(int fd) {
     char buf[32];
     ssize_t ret = pread(fd, buf, sizeof(buf) - 1, 0);
@@ -310,6 +382,7 @@ static void* fps_sync_routine(void* vargp) {
         bool need_send = fps_changed || !synced || (post_boot && !boot_confirmed);
 
         if (need_send) {
+            int prev_fps = last_fps;
             int handle = perf_hint_enable_with_type(VENDOR_HINT_FPS_UPDATE, 0, fps);
             if (handle > 0) {
                 last_fps = fps;
@@ -319,6 +392,10 @@ static void* fps_sync_routine(void* vargp) {
                     ALOGV("Synced display FPS %d to perfd", fps);
                 }
                 synced = true;
+                if (prev_fps > 0 && fps > prev_fps) {
+                    refresh_interaction_boost_on_fps_up();
+                    refresh_fling_boost_on_fps_up();
+                }
             } else if (synced) {
                 /*
                  * Down-switch (timer armed) or equal-FPS no-op: record the
@@ -555,6 +632,9 @@ void process_fling_hint(int duration_ms, int type) {
         if (release_boost(fling_handle)) {
             fling_handle = -1;
         }
+        fling_duration_ms = 0;
+        fling_ts.tv_sec = 0;
+        fling_ts.tv_nsec = 0;
         pthread_mutex_unlock(&fling_lock);
         return;
     }
@@ -569,6 +649,9 @@ void process_fling_hint(int duration_ms, int type) {
             release_boost(fling_handle);
         }
         fling_handle = new_handle;
+        clock_gettime(CLOCK_MONOTONIC, &fling_ts);
+        fling_duration_ms = duration_ms;
+        fling_type = scroll_type;
     }
     pthread_mutex_unlock(&fling_lock);
 }
