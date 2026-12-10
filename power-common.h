@@ -57,6 +57,7 @@ void power_hint(power_hint_t hint, void* data);
 void process_fling_hint(int duration_ms, int type);
 void process_gpu_load_hint(int freq_mhz, int duration_ms);
 void process_game_loading_hint(bool enabled);
+void set_sustained_performance_mode(int mode_id, bool enabled);
 bool is_expensive_rendering_supported();
 void set_expensive_rendering(bool enabled);
 void set_interactive(int on);
