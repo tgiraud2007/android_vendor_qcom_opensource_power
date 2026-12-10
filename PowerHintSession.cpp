@@ -545,6 +545,7 @@ ndk::ScopedAStatus PowerHintSessionImpl::sendHint(SessionHint hint) {
             uint32_t next = (mLastUclamp > kLoadDownStepUclamp)
                                     ? (mLastUclamp - kLoadDownStepUclamp)
                                     : 0u;
+            next = std::max(next, floorUclamp);
             mIntegralError = static_cast<double>(next);
             applyUclampLocked(next, staleTimeoutMs);
             break;

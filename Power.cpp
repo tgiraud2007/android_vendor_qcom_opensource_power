@@ -125,13 +125,19 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
         case Mode::EXPENSIVE_RENDERING:
             set_expensive_rendering(enabled);
             break;
-        case Mode::GAME:
+        case Mode::GAME: {
+            bool prev = mGameModeActive.exchange(enabled);
+            if (prev == enabled) {
+                break;
+            }
             if (!::android::base::WriteStringToFile(
                         enabled ? "23" : "30",
                         "/sys/devices/virtual/thermal/thermal_message/sconfig", true)) {
                 PLOG(WARNING) << "Failed to update thermal sconfig for Mode::GAME=" << enabled;
+                mGameModeActive.store(prev);
             }
             break;
+        }
         case Mode::GAME_LOADING:
             process_game_loading_hint(enabled);
             break;
@@ -142,8 +148,10 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
             setInteractive(enabled);
             break;
         case Mode::SUSTAINED_PERFORMANCE:
+            set_sustained_performance_mode(0, enabled);
+            break;
         case Mode::FIXED_PERFORMANCE:
-            power_hint(POWER_HINT_SUSTAINED_PERFORMANCE, enabled ? &enabled : NULL);
+            set_sustained_performance_mode(1, enabled);
             break;
         default:
             LOG(INFO) << "Mode " << static_cast<int32_t>(type) << "Not Supported";

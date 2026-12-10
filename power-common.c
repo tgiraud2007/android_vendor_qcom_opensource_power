@@ -55,6 +55,7 @@
 #define MAX_LENGTH 64
 
 static struct hint_handles handles[NUM_HINTS];
+static bool sustained_perf_modes[2] = {false, false};
 static pthread_mutex_t hint_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t launch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t interactive_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -524,6 +525,30 @@ void power_hint(power_hint_t hint, void* data) {
     }
 }
 
+void set_sustained_performance_mode(int mode_id, bool enabled) {
+    if (mode_id < 0 || mode_id >= 2) {
+        return;
+    }
+
+    pthread_mutex_lock(&hint_lock);
+    sustained_perf_modes[mode_id] = enabled;
+    bool now_active = sustained_perf_modes[0] || sustained_perf_modes[1];
+
+    if (now_active) {
+        if (handles[POWER_HINT_SUSTAINED_PERFORMANCE].handle <= 0) {
+            handles[POWER_HINT_SUSTAINED_PERFORMANCE].handle =
+                    perf_hint_enable((AOSP_DELTA + POWER_HINT_SUSTAINED_PERFORMANCE), 0);
+            handles[POWER_HINT_SUSTAINED_PERFORMANCE].ref_count =
+                    (handles[POWER_HINT_SUSTAINED_PERFORMANCE].handle > 0) ? 1 : 0;
+        }
+    } else if (handles[POWER_HINT_SUSTAINED_PERFORMANCE].handle > 0) {
+        release_request(handles[POWER_HINT_SUSTAINED_PERFORMANCE].handle);
+        handles[POWER_HINT_SUSTAINED_PERFORMANCE].handle = 0;
+        handles[POWER_HINT_SUSTAINED_PERFORMANCE].ref_count = 0;
+    }
+    pthread_mutex_unlock(&hint_lock);
+}
+
 void process_fling_hint(int duration_ms, int type) {
     pthread_mutex_lock(&fling_lock);
     if (duration_ms <= 0) {
@@ -643,14 +668,6 @@ void set_interactive(int on) {
     static int display_hint_sent;
 
     pthread_mutex_lock(&interactive_lock);
-    if (!on) {
-        /* Send Display OFF hint to perf HAL */
-        perf_hint_enable(VENDOR_HINT_DISPLAY_OFF, 0);
-    } else {
-        /* Send Display ON hint to perf HAL */
-        perf_hint_enable(VENDOR_HINT_DISPLAY_ON, 0);
-    }
-
     /**
      * Ignore consecutive display-off hints
      * Consecutive display-on hints are already handled
@@ -658,6 +675,14 @@ void set_interactive(int on) {
     if (display_hint_sent && !on) {
         pthread_mutex_unlock(&interactive_lock);
         return;
+    }
+
+    if (!on) {
+        /* Send Display OFF hint to perf HAL */
+        perf_hint_enable(VENDOR_HINT_DISPLAY_OFF, 0);
+    } else {
+        /* Send Display ON hint to perf HAL */
+        perf_hint_enable(VENDOR_HINT_DISPLAY_ON, 0);
     }
 
     display_hint_sent = !on;
