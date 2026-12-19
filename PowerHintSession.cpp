@@ -61,9 +61,10 @@ struct sched_attr_local {
 };
 
 constexpr uint32_t kUclampScale = 1024;
+constexpr uint32_t kUclampReset = UINT32_MAX;
 constexpr uint32_t kMaxSfUclampMin = 768;
 constexpr uint32_t kMaxAppUclampMin = 768;
-constexpr uint32_t kPipelineFloorUclamp = 128;
+constexpr uint32_t kPipelineFloorUclamp = 288;
 constexpr uint32_t kLoadResetFloorUclamp = 320;
 constexpr uint32_t kLoadUpFloorUclamp = 384;
 constexpr uint32_t kLoadSpikeFloorUclamp = 576;
@@ -107,7 +108,10 @@ int setTaskUclampMin(int32_t tid, uint32_t uclampMin) {
     sched_attr_local attr = {};
     attr.size = sizeof(attr);
     attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN;
-    attr.sched_util_min = std::min(uclampMin, kUclampScale);
+    // Pass UINT32_MAX (-1) when clearing so kernel uclamp_reset() clears
+    // user_defined and restores sched_util_clamp_min_rt_default (128) on RT
+    // tasks and 0 on CFS tasks instead of clobbering RT floor to 0.
+    attr.sched_util_min = (uclampMin == 0) ? kUclampReset : std::min(uclampMin, kUclampScale);
     if (syscall(__NR_sched_setattr, tid, &attr, 0) != 0) {
         return errno;
     }
